@@ -1,0 +1,158 @@
+# Builds the installers. The source is kept elsewhere and fetched with a
+# read-only key; nothing of it is stored here.
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or tag to build
+        default: cad-tools
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (MSVC)
+            os: windows-latest
+            qt_arch: win64_msvc2022_64
+            qt_version: '6.8.3'  # the download tool can't fetch 6.11 for Windows
+          - name: macOS
+            os: macos-latest
+            qt_arch: clang_64
+            # 6.8 links Apple's removed AGL framework on current macOS SDKs.
+            qt_version: '6.11.3'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt_version }}
+          arch: ${{ matrix.qt_arch }}
+          cache: true
+
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        if: runner.os != 'macOS'
+        run: cmake --preset ci -DCMAKE_PREFIX_PATH="${{ env.QT_ROOT_DIR }}" "-DPKG_DEFAULT_ADMIN_PIN=${{ secrets.DEFAULT_ADMIN_PIN }}"
+
+      # The installer people download: macOS 13.3 and later, Apple silicon + Intel.
+      - name: Configure (macOS, universal)
+        if: runner.os == 'macOS'
+        run: >
+          cmake --preset ci -DCMAKE_PREFIX_PATH="${{ env.QT_ROOT_DIR }}"
+          "-DPKG_DEFAULT_ADMIN_PIN=${{ secrets.DEFAULT_ADMIN_PIN }}"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+
+      - name: Build
+        run: cmake --build --preset ci
+
+      - name: Test
+        run: ctest --preset ci
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+      # The one-command start scripts from the README, in check mode
+      # (also builds the website, which the installer includes).
+      - name: Start script (macOS)
+        if: runner.os == 'macOS'
+        run: PRESET=ci SMOKE=1 PORT=8090 ./scripts/run-local.sh
+
+      - name: Package installer (macOS)
+        if: runner.os == 'macOS'
+        run: PRESET=ci ./packaging/macos/make-dmg.sh
+
+      # Install it as a new user would and start the website from the installed app.
+      - name: Installer works (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          DMG=$(ls dist/PackagingDesigner-*-mac-*.dmg)
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/pd "$DMG"
+          mkdir -p /tmp/apps && cp -R "/tmp/pd/Packaging Designer.app" /tmp/apps/
+          hdiutil detach -quiet /tmp/pd
+          "/tmp/apps/Packaging Designer.app/Contents/MacOS/PackagingDesigner" --start-website &
+          APP=$!
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8080/api/health && break; sleep 1; done
+          curl -fs http://127.0.0.1:8080/ | grep -q '<div id="root">'
+          kill $APP
+          echo "Installed app started and its website answered. Works on macOS $(cat dist/macos-minimum.txt)+"
+
+      - name: Upload macOS installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackagingDesigner-macOS
+          path: dist/*.dmg
+          if-no-files-found: error
+
+      - name: Start script (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/run-local.ps1 -Preset ci -QtDir "$env:QT_ROOT_DIR" -Port 8090 -SmokeTest
+
+      - name: Package installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -BuildDir build/ci
+
+      # Install it the way the client will (no admin rights, as a new user),
+      # then start the website from the installed app, as on macOS.
+      - name: Installer works
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $setup = Get-ChildItem dist/PackagingDesigner-Setup-*.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "PD"
+          Start-Process $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /DIR=`"$dir`"" -Wait
+          foreach ($f in "PackagingDesigner.exe", "pkgserver.exe", "web/index.html", "web/config.json",
+                         "vcruntime140.dll", "msvcp140.dll", "platforms/qwindows.dll") {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "Installer is missing $f" }
+          }
+          if (Test-Path (Join-Path $dir "vc_redist.x64.exe")) { throw "vc_redist should not be shipped" }
+
+          $app = Start-Process (Join-Path $dir "PackagingDesigner.exe") -ArgumentList "--start-website" -PassThru
+          $health = $null
+          for ($i = 0; $i -lt 60 -and -not $health; $i++) {
+            if ($app.HasExited) { throw "The installed app quit on start (exit code $($app.ExitCode))" }
+            try { $health = Invoke-RestMethod "http://127.0.0.1:8080/api/health" -TimeoutSec 2 } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $health -or -not $health.requests) { throw "The installed app's website did not answer" }
+          $page = Invoke-WebRequest "http://127.0.0.1:8080/" -UseBasicParsing -TimeoutSec 5
+          if ($page.Content -notmatch '<div id="root">') { throw "Website page not served" }
+          $catalog = Invoke-RestMethod "http://127.0.0.1:8080/api/catalog" -TimeoutSec 5
+          if ($catalog.styles.Count -lt 1) { throw "Box catalog is empty" }
+
+          # Force-quit the app: its website server must stop by itself.
+          Stop-Process -Id $app.Id -Force
+          $stopped = $false
+          for ($i = 0; $i -lt 20 -and -not $stopped; $i++) {
+            Start-Sleep -Milliseconds 500
+            $stopped = -not (Get-Process pkgserver -ErrorAction SilentlyContinue)
+          }
+          if (-not $stopped) { throw "pkgserver kept running after the app was closed" }
+          Write-Host "Installed app started, its website answered, and it stopped with the app."
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackagingDesigner-Windows
+          path: dist/*.*
+          if-no-files-found: error
