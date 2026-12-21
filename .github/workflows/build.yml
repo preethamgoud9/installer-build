@@ -149,6 +149,35 @@ jobs:
           if (-not $stopped) { throw "pkgserver kept running after the app was closed" }
           Write-Host "Installed app started, its website answered, and it stopped with the app."
 
+      # Factory PCs run Windows 10 1809, which can't switch a program to UTF-8.
+      # pkgserver doesn't ask for that, so this is how it runs there: a data
+      # folder in Hindi must still work.
+      - name: Website works from a folder named in Hindi
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "PD"
+          $data = Join-Path $env:RUNNER_TEMP "डाई दुकान"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $env:PKG_ADMIN_TOKEN = "ci-only-password"
+          $server = Start-Process (Join-Path $dir "pkgserver.exe") -PassThru -NoNewWindow `
+            -ArgumentList "--port 8099 --web `"$dir\web`" --data `"$data`""
+          $health = $null
+          for ($i = 0; $i -lt 30 -and -not $health; $i++) {
+            if ($server.HasExited) { throw "pkgserver quit (exit code $($server.ExitCode))" }
+            try { $health = Invoke-RestMethod "http://127.0.0.1:8099/api/health" -TimeoutSec 2 } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $health.requests) { throw "The website did not answer" }
+          $account = @{ username = "ci"; password = "ci-only-1"; company = "CI" } | ConvertTo-Json
+          Invoke-RestMethod "http://127.0.0.1:8099/api/admin/accounts" -Method Post -Body $account -ContentType "application/json" `
+            -Headers @{ Authorization = "Bearer ci-only-password" } | Out-Null
+          foreach ($f in "requests", "styles", "accounts.json") {
+            if (-not (Test-Path -LiteralPath (Join-Path $data $f))) { throw "$f is not in the Hindi folder" }
+          }
+          Stop-Process -Id $server.Id -Force
+          Write-Host "The website runs and saves in a folder named in Hindi."
+
       - name: Upload Windows installer
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
