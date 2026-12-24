@@ -172,7 +172,7 @@ jobs:
           $account = @{ username = "ci"; password = "ci-only-1"; company = "CI" } | ConvertTo-Json
           Invoke-RestMethod "http://127.0.0.1:8099/api/admin/accounts" -Method Post -Body $account -ContentType "application/json" `
             -Headers @{ Authorization = "Bearer ci-only-password" } | Out-Null
-          foreach ($f in "requests", "styles", "accounts.json") {
+          foreach ($f in "requests", "styles", "portal.db") {
             if (-not (Test-Path -LiteralPath (Join-Path $data $f))) { throw "$f is not in the Hindi folder" }
           }
           Stop-Process -Id $server.Id -Force
