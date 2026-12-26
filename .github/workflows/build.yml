@@ -93,14 +93,6 @@ jobs:
           kill $APP
           echo "Installed app started and its website answered. Works on macOS $(cat dist/macos-minimum.txt)+"
 
-      - name: Upload macOS installer
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: PackagingDesigner-macOS
-          path: dist/*.dmg
-          if-no-files-found: error
-
       - name: Start script (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -178,10 +170,35 @@ jobs:
           Stop-Process -Id $server.Id -Force
           Write-Host "The website runs and saves in a folder named in Hindi."
 
+      # This repository is public, so its downloads are too: only locked files
+      # leave here. scripts/dev/get-installers.sh in the source opens them.
+      - name: Lock the installers
+        shell: bash
+        env:
+          INSTALLER_PASSWORD: ${{ secrets.INSTALLER_PASSWORD }}
+        run: |
+          [ "${#INSTALLER_PASSWORD}" -ge 32 ] || { echo "INSTALLER_PASSWORD is not set"; exit 1; }
+          mkdir locked
+          for f in dist/*.dmg dist/*.exe dist/*.zip; do
+            [ -f "$f" ] || continue
+            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:INSTALLER_PASSWORD -in "$f" -out "locked/$(basename "$f").locked"
+          done
+          ls -l locked
+
+      - name: Upload macOS installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackagingDesigner-macOS
+          path: locked/*.locked
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Upload Windows installer
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: PackagingDesigner-Windows
-          path: dist/*.*
+          path: locked/*.locked
           if-no-files-found: error
+          retention-days: 3
